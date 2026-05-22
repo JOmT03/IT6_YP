@@ -1,0 +1,1807 @@
+--- routes/web.php ---
+
+<?php
+// routes/web.php
+
+use Illuminate\Support\Facades\Route;
+use App\Http\Controllers\AuthController;
+use App\Http\Controllers\ProductController;
+use App\Http\Controllers\CartController;
+use App\Http\Controllers\OrderController;
+use App\Http\Controllers\AdminController;
+
+// GUEST HOME
+Route::get('/', function () {
+    if (auth()->check()) return redirect()->route('products.index');
+    return view('welcome');
+})->name('home');
+
+// AUTH ROUTES (guest only)
+Route::middleware('guest')->group(function () {
+    Route::get('/login',    [AuthController::class, 'showLogin'])->name('login');
+    Route::post('/login',   [AuthController::class, 'login']);
+    Route::get('/register', [AuthController::class, 'showRegister'])->name('register');
+    Route::post('/register',[AuthController::class, 'register']);
+});
+Route::post('/logout', [AuthController::class, 'logout'])->middleware('auth')->name('logout');
+
+// USER ROUTES
+Route::middleware(['auth'])->group(function () {
+    Route::get('/menu',            [ProductController::class, 'index'])->name('products.index');
+    Route::post('/cart/add',       [CartController::class, 'add'])->name('cart.add');
+    Route::post('/cart/update',    [CartController::class, 'update'])->name('cart.update');
+    Route::post('/cart/clear',     [CartController::class, 'clear'])->name('cart.clear');
+    Route::get('/checkout',            [OrderController::class, 'checkout'])->name('orders.checkout');
+    Route::post('/order/save-draft',   [OrderController::class, 'saveDraft'])->name('orders.saveDraft');
+    Route::get('/orders/{id}/success', [OrderController::class, 'success'])->name('orders.success');
+    Route::get('/my-orders',           [OrderController::class, 'index'])->name('orders.index');
+    Route::get('/orders/{id}/edit',    [OrderController::class, 'edit'])->name('orders.edit');
+    Route::post('/order/submit',       [OrderController::class, 'submit'])->name('orders.submit');
+    Route::post('/order/cancel',       [OrderController::class, 'cancel'])->name('orders.cancel');
+    Route::post('/order/update-item',  [OrderController::class, 'updateItem'])->name('orders.updateItem');
+    Route::post('/order/remove-item',  [OrderController::class, 'removeItem'])->name('orders.removeItem');
+});
+
+// ADMIN ROUTES
+Route::middleware(['auth','admin'])->prefix('admin')->name('admin.')->group(function () {
+    Route::get('/orders',               [AdminController::class, 'orders'])->name('orders');
+    Route::post('/order/approve',       [AdminController::class, 'approve'])->name('orders.approve');
+    Route::post('/order/reject',        [AdminController::class, 'reject'])->name('orders.reject');
+    Route::post('/order/update-status', [AdminController::class, 'updateStatus'])->name('orders.updateStatus');
+    Route::get('/products',             [AdminController::class, 'products'])->name('products');
+    Route::get('/products/create',      [AdminController::class, 'createProduct'])->name('products.create');
+    Route::post('/products',            [AdminController::class, 'storeProduct'])->name('products.store');
+    Route::get('/products/{id}/edit',   [AdminController::class, 'editProduct'])->name('products.edit');
+    Route::put('/products/{id}',        [AdminController::class, 'updateProduct'])->name('products.update');
+    Route::delete('/products/{id}',     [AdminController::class, 'deleteProduct'])->name('products.delete');
+});
+
+--- app/Models/Product.php ---
+
+<?php
+// app/Models/Product.php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class Product extends Model
+{
+    protected $fillable = [
+        'name',
+        'description',
+        'price',
+        'category',
+        'stock',
+        'image',   // ✅ added
+    ];
+
+    protected $casts = [
+        'price' => 'decimal:2',
+        'stock' => 'integer',
+    ];
+
+    public function isAvailable(): bool
+    {
+        return $this->stock > 0;
+    }
+
+    // ✅ Get image URL — returns actual image or emoji fallback
+    public function getImageUrlAttribute(): ?string
+    {
+        if ($this->image && file_exists(public_path('images/products/' . $this->image))) {
+            return asset('images/products/' . $this->image);
+        }
+        return null;
+    }
+
+    public function orderItems()
+    {
+        return $this->hasMany(OrderItem::class);
+    }
+}
+
+--- app/Models/Order.php ---
+
+<?php
+// app/Models/Order.php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class Order extends Model
+{
+    protected $fillable = [
+        'user_id',
+        'customer_name',
+        'phone',
+        'address',
+        'payment_method',
+        'delivery_time',
+        'status',
+        'total_amount',
+        'notes',
+    ];
+
+    protected $casts = [
+        'total_amount' => 'decimal:2',
+    ];
+
+    const STATUSES = [
+        'draft', 'submitted', 'approved',
+        'processing', 'ready', 'completed', 'cancelled'
+    ];
+
+    const STOCK_DEDUCTED_STATUSES = [
+        'approved', 'processing', 'ready', 'completed'
+    ];
+
+    public function user()    { return $this->belongsTo(User::class); }
+    public function items()   { return $this->hasMany(OrderItem::class); }
+
+    public function recalculateTotal()
+    {
+        $this->update(['total_amount' => $this->items()->sum('subtotal')]);
+    }
+
+    public function isDraft(): bool       { return $this->status === 'draft'; }
+    public function isSubmitted(): bool   { return $this->status === 'submitted'; }
+    public function isEditable(): bool    { return $this->status === 'draft'; }
+    public function isCancellable(): bool { return in_array($this->status, ['draft', 'submitted']); }
+
+    public function stockAlreadyDeducted(): bool
+    {
+        return in_array($this->status, self::STOCK_DEDUCTED_STATUSES);
+    }
+}
+
+--- app/Models/OrderItem.php ---
+
+<?php
+// app/Models/OrderItem.php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class OrderItem extends Model
+{
+    protected $fillable = [
+        'order_id',
+        'product_id',
+        'product_name',
+        'quantity',
+        'price',
+        'subtotal',
+    ];
+
+    protected $casts = [
+        'quantity' => 'integer',
+        'price'    => 'decimal:2',
+        'subtotal' => 'decimal:2',
+    ];
+
+    public function order()
+    {
+        return $this->belongsTo(Order::class);
+    }
+
+    public function product()
+    {
+        return $this->belongsTo(Product::class);
+    }
+}
+
+--- app/Http/Controllers/ProductController.php ---
+
+<?php
+// app/Http/Controllers/ProductController.php
+
+namespace App\Http\Controllers;
+
+use App\Models\Product;
+
+class ProductController extends Controller
+{
+    public function index()
+    {
+        $products   = Product::orderBy('category')->orderBy('name')->get();
+        $categories = $products->pluck('category')->unique()->filter()->values();
+        $cart       = session('cart', []);
+        $cartCount  = collect($cart)->sum('quantity');
+        $cartTotal  = collect($cart)->sum(fn($i) => $i['price'] * $i['quantity']);
+
+        return view('products.index', compact('products', 'categories', 'cart', 'cartCount', 'cartTotal'));
+    }
+}
+
+--- app/Http/Controllers/CartController.php ---
+
+<?php
+// app/Http/Controllers/CartController.php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\Request;
+use App\Models\Product;
+
+class CartController extends Controller
+{
+    // Add item to cart
+    public function add(Request $request)
+    {
+        $product = Product::findOrFail($request->id);
+
+        // ✅ FIXED: check actual integer stock, not just truthiness
+        if ($product->stock <= 0) {
+            return response()->json(['error' => $product->name . ' is out of stock.']);
+        }
+
+        $cart = session()->get('cart', []);
+        $id   = $product->id;
+
+        $currentQty = isset($cart[$id]) ? $cart[$id]['quantity'] : 0;
+
+        // Don't exceed available stock
+        if ($currentQty >= $product->stock) {
+            return response()->json(['error' => 'Maximum stock reached (' . $product->stock . ').']);
+        }
+
+        if (isset($cart[$id])) {
+            $cart[$id]['quantity']++;
+        } else {
+            $cart[$id] = [
+                'name'     => $product->name,
+                'price'    => (float) $product->price,
+                'quantity' => 1,
+            ];
+        }
+
+        session()->put('cart', $cart);
+
+        $count = collect($cart)->sum('quantity');
+        $total = collect($cart)->sum(fn($i) => $i['price'] * $i['quantity']);
+
+        return response()->json([
+            'success' => true,
+            'cart'    => $cart,
+            'count'   => $count,
+            'total'   => number_format($total, 2),
+        ]);
+    }
+
+    // Update quantity (+1 / -1)
+    public function update(Request $request)
+    {
+        $id     = $request->id;
+        $change = (int) $request->change;
+        $cart   = session()->get('cart', []);
+
+        if (isset($cart[$id])) {
+            $newQty = $cart[$id]['quantity'] + $change;
+
+            // Cap at stock when increasing
+            if ($change > 0) {
+                $product = Product::find($id);
+                if ($product && $newQty > $product->stock) {
+                    $newQty = $product->stock;
+                }
+            }
+
+            if ($newQty <= 0) {
+                unset($cart[$id]);
+            } else {
+                $cart[$id]['quantity'] = $newQty;
+            }
+        }
+
+        session()->put('cart', $cart);
+
+        $count = collect($cart)->sum('quantity');
+        $total = collect($cart)->sum(fn($i) => $i['price'] * $i['quantity']);
+
+        return response()->json([
+            'cart'  => $cart,
+            'count' => $count,
+            'total' => number_format($total, 2),
+        ]);
+    }
+
+    // Clear entire cart
+    public function clear()
+    {
+        session()->forget('cart');
+        return response()->json(['success' => true]);
+    }
+}
+
+--- app/Http/Controllers/OrderController.php ---
+
+<?php
+// app/Http/Controllers/OrderController.php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use App\Models\Order;
+use App\Models\OrderItem;
+
+class OrderController extends Controller
+{
+    // GET /my-orders
+    public function index()
+    {
+        $orders = Order::with('items')
+            ->where('user_id', auth()->id())
+            ->latest()
+            ->get();
+
+        return view('orders.index', compact('orders'));
+    }
+
+    // GET /checkout
+    public function checkout()
+    {
+        $cart = session('cart', []);
+        if (empty($cart)) {
+            return redirect()->route('products.index')
+                ->with('error', 'Your cart is empty.');
+        }
+
+        $subtotal = collect($cart)->sum(fn($i) => $i['price'] * $i['quantity']);
+        $user     = auth()->user();
+
+        return view('orders.checkout', compact('cart', 'subtotal', 'user'));
+    }
+
+    // POST /order/save-draft
+    public function saveDraft(Request $request)
+    {
+        $request->validate([
+            'customer_name' => 'required|string|max:100',
+            'phone'         => 'required|string|max:20',
+            'address'       => 'required|string|max:500',
+        ]);
+
+        $cart = session('cart', []);
+        if (empty($cart)) {
+            return back()->with('error', 'Cart is empty.');
+        }
+
+        // Save phone to user profile for next time
+        auth()->user()->update(['phone' => $request->phone]);
+
+        DB::beginTransaction();
+        try {
+            $order = Order::create([
+                'user_id'        => auth()->id(),
+                'customer_name'  => $request->customer_name,
+                'phone'          => $request->phone,
+                'address'        => $request->address,
+                'payment_method' => 'Cash on Delivery',
+                'delivery_time'  => 'ASAP',
+                'status'         => 'draft',
+                'total_amount'   => 0,
+                'notes'          => $request->notes,
+            ]);
+
+            foreach ($cart as $productId => $item) {
+                OrderItem::create([
+                    'order_id'     => $order->id,
+                    'product_id'   => $productId,
+                    'product_name' => $item['name'],
+                    'quantity'     => $item['quantity'],
+                    'price'        => $item['price'],
+                    'subtotal'     => $item['price'] * $item['quantity'],
+                ]);
+            }
+
+            $order->recalculateTotal();
+            session()->forget('cart');
+            DB::commit();
+
+            return redirect()->route('orders.success', $order->id);
+
+        } catch (\Exception $e) {
+            DB::rollBack();
+            return back()->with('error', 'Failed to save order. Please try again.');
+        }
+    }
+
+    // GET /orders/{id}/success
+    public function success($id)
+    {
+        $order = Order::with('items')
+            ->where('user_id', auth()->id())
+            ->findOrFail($id);
+
+        return view('orders.success', compact('order'));
+    }
+
+    // POST /order/submit
+    public function submit(Request $request)
+    {
+        $order = Order::where('user_id', auth()->id())
+            ->findOrFail($request->order_id);
+
+        if ($order->status !== 'draft') {
+            return back()->with('error', 'Only draft orders can be submitted.');
+        }
+
+        $order->update(['status' => 'submitted']);
+
+        return back()->with('success', 'Order #' . str_pad($order->id, 4, '0', STR_PAD_LEFT) . ' submitted to the kitchen!');
+    }
+
+    // POST /order/cancel
+    public function cancel(Request $request)
+    {
+        $order = Order::where('user_id', auth()->id())
+            ->findOrFail($request->order_id);
+
+        if (!$order->isCancellable()) {
+            return back()->with('error', 'This order cannot be cancelled.');
+        }
+
+        $order->update(['status' => 'cancelled']);
+
+        return back()->with('success', 'Order #' . str_pad($order->id, 4, '0', STR_PAD_LEFT) . ' cancelled.');
+    }
+
+    // GET /orders/{id}/edit
+    public function edit($id)
+    {
+        $order = Order::with('items')
+            ->where('user_id', auth()->id())
+            ->findOrFail($id);
+
+        if (!$order->isEditable()) {
+            return redirect()->route('orders.index')
+                ->with('error', 'Only draft orders can be edited.');
+        }
+
+        return view('orders.edit', compact('order'));
+    }
+
+    // POST /order/update-item
+    public function updateItem(Request $request)
+    {
+        $item  = OrderItem::findOrFail($request->item_id);
+        $order = Order::where('user_id', auth()->id())->findOrFail($item->order_id);
+
+        if (!$order->isEditable()) {
+            return back()->with('error', 'Cannot edit this order.');
+        }
+
+        $qty = max(1, (int) $request->quantity);
+        $item->update([
+            'quantity' => $qty,
+            'subtotal' => $qty * $item->price,
+        ]);
+
+        $order->recalculateTotal();
+        return back()->with('success', 'Item updated.');
+    }
+
+    // POST /order/remove-item
+    public function removeItem(Request $request)
+    {
+        $item  = OrderItem::findOrFail($request->item_id);
+        $order = Order::where('user_id', auth()->id())->findOrFail($item->order_id);
+
+        if (!$order->isEditable()) {
+            return back()->with('error', 'Cannot edit this order.');
+        }
+
+        $item->delete();
+        $order->recalculateTotal();
+
+        if ($order->items()->count() === 0) {
+            $order->update(['status' => 'cancelled']);
+            return redirect()->route('orders.index')
+                ->with('info', 'Order cancelled — all items removed.');
+        }
+
+        return back()->with('success', 'Item removed.');
+    }
+}
+
+--- app/Http/Controllers/AdminController.php ---
+
+<?php
+// app/Http/Controllers/AdminController.php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+use App\Models\Order;
+use App\Models\Product;
+
+class AdminController extends Controller
+{
+    // GET /admin/orders
+    public function orders(Request $request)
+    {
+        $filter = $request->get('filter', 'all');
+        $validFilters = ['all', ...Order::STATUSES];
+        if (!in_array($filter, $validFilters)) $filter = 'all';
+
+        $query = Order::with(['items', 'user'])->latest();
+        if ($filter !== 'all') $query->where('status', $filter);
+
+        $orders = $query->get();
+        $counts = Order::selectRaw('status, count(*) as count')
+            ->groupBy('status')->pluck('count', 'status');
+
+        return view('admin.orders', compact('orders', 'filter', 'counts'));
+    }
+
+    // POST /admin/order/approve
+    public function approve(Request $request)
+    {
+        $order = Order::with('items.product')->findOrFail($request->order_id);
+
+        if ($order->status !== 'submitted') {
+            return back()->with('error', 'Only submitted orders can be approved.');
+        }
+
+        $stockIssues = [];
+        foreach ($order->items as $item) {
+            if (!$item->product || $item->product->stock < $item->quantity) {
+                $have = $item->product ? $item->product->stock : 0;
+                $stockIssues[] = $item->product_name . " (need {$item->quantity}, have {$have})";
+            }
+        }
+
+        if (!empty($stockIssues)) {
+            return back()->with('error', 'Cannot approve — insufficient stock: ' . implode(', ', $stockIssues));
+        }
+
+        DB::beginTransaction();
+        try {
+            foreach ($order->items as $item) {
+                $item->product->decrement('stock', $item->quantity);
+            }
+            $order->update(['status' => 'approved']);
+            DB::commit();
+            return back()->with('success', 'Order #' . str_pad($order->id, 4, '0', STR_PAD_LEFT) . ' approved. Stock updated.');
+        } catch (\Exception $e) {
+            DB::rollBack();
+            return back()->with('error', 'Something went wrong. Please try again.');
+        }
+    }
+
+    // POST /admin/order/reject
+    public function reject(Request $request)
+    {
+        $order = Order::findOrFail($request->order_id);
+        if ($order->status !== 'submitted') {
+            return back()->with('error', 'Only submitted orders can be rejected.');
+        }
+        $order->update(['status' => 'cancelled']);
+        return back()->with('info', 'Order #' . str_pad($order->id, 4, '0', STR_PAD_LEFT) . ' rejected.');
+    }
+
+    // POST /admin/order/update-status
+    public function updateStatus(Request $request)
+    {
+        $order     = Order::with('items.product')->findOrFail($request->order_id);
+        $newStatus = $request->status;
+
+        if (!in_array($newStatus, Order::STATUSES)) {
+            return back()->with('error', 'Invalid status.');
+        }
+        if ($order->status === $newStatus) {
+            return back()->with('info', 'No change made.');
+        }
+
+        DB::beginTransaction();
+        try {
+            if ($newStatus === 'approved' && !$order->stockAlreadyDeducted()) {
+                foreach ($order->items as $item) {
+                    if ($item->product && $item->product->stock < $item->quantity) {
+                        DB::rollBack();
+                        return back()->with('error', 'Insufficient stock for: ' . $item->product_name);
+                    }
+                }
+                foreach ($order->items as $item) {
+                    if ($item->product) $item->product->decrement('stock', $item->quantity);
+                }
+            }
+
+            if ($newStatus === 'cancelled' && $order->stockAlreadyDeducted()) {
+                foreach ($order->items as $item) {
+                    if ($item->product) $item->product->increment('stock', $item->quantity);
+                }
+            }
+
+            $order->update(['status' => $newStatus]);
+            DB::commit();
+            return back()->with('success', 'Status updated to "' . ucfirst($newStatus) . '".');
+        } catch (\Exception $e) {
+            DB::rollBack();
+            return back()->with('error', 'Something went wrong.');
+        }
+    }
+
+    // GET /admin/products
+    public function products()
+    {
+        $products   = Product::orderBy('category')->orderBy('name')->get();
+        $categories = $products->pluck('category')->unique()->filter()->values();
+        return view('admin.products', compact('products', 'categories'));
+    }
+
+    // GET /admin/products/create
+    public function createProduct()
+    {
+        $categories = Product::select('category')->distinct()->orderBy('category')->pluck('category');
+        return view('admin.create_product', compact('categories'));
+    }
+
+    // POST /admin/products
+    public function storeProduct(Request $request)
+    {
+        $request->validate([
+            'name'        => 'required|string|max:150',
+            'price'       => 'required|numeric|min:0',
+            'category'    => 'required|string|max:100',
+            'stock'       => 'required|integer|min:0',
+            'image'       => 'nullable|image|mimes:jpg,jpeg,png,webp|max:2048',
+        ]);
+
+        $data = $request->only('name', 'description', 'price', 'category', 'stock');
+
+        // Handle image upload
+        if ($request->hasFile('image')) {
+            $file     = $request->file('image');
+            $filename = time() . '_' . str_replace(' ', '_', $file->getClientOriginalName());
+            $file->move(public_path('images/products'), $filename);
+            $data['image'] = $filename;
+        }
+
+        Product::create($data);
+
+        return redirect()->route('admin.products')
+            ->with('success', '"' . $request->name . '" added successfully.');
+    }
+
+    // GET /admin/products/{id}/edit
+    public function editProduct($id)
+    {
+        $product    = Product::findOrFail($id);
+        $categories = Product::select('category')->distinct()->orderBy('category')->pluck('category');
+        return view('admin.edit_product', compact('product', 'categories'));
+    }
+
+    // PUT /admin/products/{id}
+    public function updateProduct(Request $request, $id)
+    {
+        $product = Product::findOrFail($id);
+
+        $request->validate([
+            'name'     => 'required|string|max:150',
+            'price'    => 'required|numeric|min:0',
+            'category' => 'required|string|max:100',
+            'stock'    => 'required|integer|min:0',
+            'image'    => 'nullable|image|mimes:jpg,jpeg,png,webp|max:2048',
+        ]);
+
+        $data = $request->only('name', 'description', 'price', 'category', 'stock');
+
+        // Handle new image upload
+        if ($request->hasFile('image')) {
+            // Delete old image if exists
+            if ($product->image && file_exists(public_path('images/products/' . $product->image))) {
+                unlink(public_path('images/products/' . $product->image));
+            }
+            $file     = $request->file('image');
+            $filename = time() . '_' . str_replace(' ', '_', $file->getClientOriginalName());
+            $file->move(public_path('images/products'), $filename);
+            $data['image'] = $filename;
+        }
+
+        $product->update($data);
+
+        return redirect()->route('admin.products')
+            ->with('success', '"' . $product->name . '" updated.');
+    }
+
+    // DELETE /admin/products/{id}
+    public function deleteProduct($id)
+    {
+        $product = Product::findOrFail($id);
+
+        // Delete image file if exists
+        if ($product->image && file_exists(public_path('images/products/' . $product->image))) {
+            unlink(public_path('images/products/' . $product->image));
+        }
+
+        $name = $product->name;
+        $product->delete();
+
+        return redirect()->route('admin.products')
+            ->with('info', '"' . $name . '" deleted.');
+    }
+}
+
+--- resources/views/products/index.blade.php ---
+
+{{-- resources/views/products/index.blade.php --}}
+@extends('layouts.app')
+@section('title', 'Menu — Yan\'s Pizza')
+
+@push('styles')
+<style>
+    body { overflow-x: hidden; }
+    .catalog-layout { display: flex; min-height: calc(100vh - 64px); }
+    .catalog-main { flex: 1; min-width: 0; }
+    .catalog-topbar {
+        position: sticky; top: 64px; z-index: 50;
+        background: rgba(13,13,13,.97); backdrop-filter: blur(8px);
+        border-bottom: 1px solid var(--border);
+        padding: 14px 40px; display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+    }
+    .search-wrap { position: relative; flex: 0 0 240px; }
+    .search-wrap input { width: 100%; background: var(--surface); border: 1px solid var(--border); color: var(--cream); padding: 9px 14px 9px 36px; font-family: 'DM Sans', sans-serif; font-size: 13px; outline: none; transition: border-color .2s; }
+    .search-wrap input:focus { border-color: var(--gold); }
+    .search-wrap input::placeholder { color: var(--muted); }
+    .search-icon { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); font-size: 13px; opacity: .4; pointer-events: none; }
+    .tab-list { display: flex; gap: 4px; flex-wrap: wrap; }
+    .tab-btn { padding: 7px 16px; font-size: 11px; font-weight: 700; letter-spacing: 1.5px; text-transform: uppercase; color: var(--muted); background: transparent; border: 1px solid transparent; cursor: pointer; font-family: 'DM Sans', sans-serif; transition: all .18s; }
+    .tab-btn:hover { color: var(--cream); border-color: var(--border); }
+    .tab-btn.active { color: #000; background: var(--gold); border-color: var(--gold); }
+    .catalog-sections { padding: 36px 40px; }
+    .cat-section { display: none; }
+    .cat-section.active { display: block; }
+    .cat-title { font-family: 'Cormorant Garamond', serif; font-size: 28px; font-weight: 300; color: var(--cream); margin-bottom: 24px; padding-bottom: 14px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 12px; }
+
+    /* PRODUCT GRID */
+    .product-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 1px; background: var(--border); border: 1px solid var(--border); margin-bottom: 48px; }
+    .product-card { background: var(--surface); display: flex; flex-direction: column; transition: background .2s; }
+    .product-card:hover { background: var(--surface2); }
+
+    /* IMAGE — actual photo or emoji fallback */
+    .product-img {
+        width: 100%; height: 160px; object-fit: cover;
+        border-bottom: 1px solid var(--border);
+        display: block;
+    }
+    .product-emoji {
+        height: 160px; display: flex; align-items: center; justify-content: center;
+        font-size: 56px; background: linear-gradient(135deg,#1a1a1a,#111);
+        border-bottom: 1px solid var(--border);
+    }
+
+    .product-body { padding: 16px; flex: 1; display: flex; flex-direction: column; }
+    .product-name { font-family: 'Cormorant Garamond', serif; font-size: 18px; color: var(--cream); margin-bottom: 4px; }
+    .product-desc { font-size: 12px; color: var(--muted); line-height: 1.5; flex: 1; margin-bottom: 14px; }
+    .product-footer { display: flex; align-items: center; justify-content: space-between; margin-top: auto; }
+    .product-price { font-size: 18px; font-weight: 600; color: var(--gold); font-family: 'Cormorant Garamond', serif; }
+    .add-btn { width: 34px; height: 34px; background: var(--gold); border: none; color: #000; font-size: 22px; font-weight: 300; cursor: pointer; display: flex; align-items: center; justify-content: center; transition: background .15s, transform .1s; }
+    .add-btn:hover { background: var(--gold-lt); transform: scale(1.08); }
+    .add-btn.oos { background: var(--surface2); color: var(--muted); border: 1px solid var(--border); cursor: not-allowed; }
+    .oos-label { font-size: 10px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; color: var(--red); margin-bottom: 8px; }
+    .stock-chip { font-size: 10px; color: var(--muted); background: rgba(255,255,255,.04); padding: 2px 8px; margin-bottom: 8px; display: inline-block; }
+    .admin-actions { display: flex; gap: 1px; border-top: 1px solid var(--border); }
+    .admin-actions a { flex: 1; padding: 8px; text-align: center; font-size: 10px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; background: var(--surface2); color: var(--muted); transition: all .15s; }
+    .admin-actions a:hover { color: var(--cream); background: var(--surface); }
+    .admin-actions a.del:hover { color: var(--red); }
+    .no-results { display: none; text-align: center; padding: 80px; color: var(--muted); font-size: 14px; }
+    .no-results.visible { display: block; }
+
+    /* CART SIDEBAR */
+    .cart-sidebar { width: 300px; flex-shrink: 0; background: var(--surface); border-left: 1px solid var(--border); display: flex; flex-direction: column; position: sticky; top: 64px; height: calc(100vh - 64px); }
+    .cart-head { padding: 18px 22px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; }
+    .cart-head h3 { font-family: 'Cormorant Garamond', serif; font-size: 22px; font-weight: 400; color: var(--cream); }
+    .cart-badge { background: var(--gold); color: #000; font-size: 11px; font-weight: 700; padding: 3px 10px; min-width: 28px; text-align: center; }
+    .cart-items { flex: 1; overflow-y: auto; padding: 6px 0; scrollbar-width: thin; scrollbar-color: #2a2a2a transparent; }
+    .cart-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; color: var(--muted); font-size: 13px; gap: 10px; }
+    .cart-empty-icon { font-size: 38px; opacity: .2; }
+    .cart-item { display: flex; align-items: center; gap: 10px; padding: 11px 18px; border-bottom: 1px solid rgba(255,255,255,.04); }
+    .cart-item-info { flex: 1; min-width: 0; }
+    .cart-item-name { font-size: 13px; color: var(--cream); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .cart-item-price { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .cart-qty { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .qty-btn { width: 24px; height: 24px; background: var(--surface2); border: 1px solid var(--border); color: var(--cream); cursor: pointer; font-size: 14px; display: flex; align-items: center; justify-content: center; transition: all .15s; }
+    .qty-btn:hover { border-color: var(--gold); color: var(--gold); }
+    .qty-num { font-size: 13px; font-weight: 700; color: var(--cream); min-width: 16px; text-align: center; }
+    .cart-foot { padding: 18px 22px; border-top: 1px solid var(--border); }
+    .cart-total-row { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 14px; }
+    .cart-total-label { font-size: 10px; font-weight: 700; letter-spacing: 2px; text-transform: uppercase; color: var(--muted); }
+    .cart-total-amt { font-family: 'Cormorant Garamond', serif; font-size: 26px; font-weight: 600; color: var(--gold); }
+    .checkout-btn { display: block; width: 100%; padding: 13px; background: var(--gold); color: #000; font-size: 11px; font-weight: 700; letter-spacing: 2px; text-transform: uppercase; border: none; cursor: pointer; font-family: 'DM Sans', sans-serif; text-align: center; text-decoration: none; transition: background .2s; }
+    .checkout-btn:hover { background: var(--gold-lt); }
+    .checkout-btn.disabled { background: var(--surface2); color: var(--muted); pointer-events: none; border: 1px solid var(--border); }
+</style>
+@endpush
+
+@section('content')
+<div class="catalog-layout">
+
+    {{-- MAIN CATALOG --}}
+    <div class="catalog-main">
+        <div class="catalog-topbar">
+            <div class="search-wrap">
+                <span class="search-icon">🔍</span>
+                <input type="text" id="search" placeholder="Search menu..." oninput="filterProducts(this.value)" autocomplete="off">
+            </div>
+            <div class="tab-list" id="tabs">
+                @foreach($categories as $i => $cat)
+                <button class="tab-btn {{ $i === 0 ? 'active' : '' }}" onclick="showCat({{ $i }}, this)">
+                    {{ $cat }}
+                </button>
+                @endforeach
+            </div>
+        </div>
+
+        <div class="catalog-sections">
+            <div class="no-results" id="no-results">No products match your search.</div>
+
+            @foreach($categories as $i => $cat)
+            @php
+                $emoji = match(true) {
+                    str_contains(strtolower($cat), 'pizza')    => '🍕',
+                    str_contains(strtolower($cat), 'pasta')    => '🍝',
+                    str_contains(strtolower($cat), 'drink')    => '🥤',
+                    str_contains(strtolower($cat), 'beverage') => '🥤',
+                    str_contains(strtolower($cat), 'chips')    => '🍟',
+                    str_contains(strtolower($cat), 'snack')    => '🍟',
+                    str_contains(strtolower($cat), 'side')     => '🍟',
+                    str_contains(strtolower($cat), 'dessert')  => '🍰',
+                    str_contains(strtolower($cat), 'burger')   => '🍔',
+                    str_contains(strtolower($cat), 'chicken')  => '🍗',
+                    default                                     => '🍽️',
+                };
+            @endphp
+            <div class="cat-section {{ $i === 0 ? 'active' : '' }}" id="cat-{{ $i }}">
+                <div class="cat-title">{{ $emoji }} {{ $cat }}</div>
+                <div class="product-grid">
+                    @foreach($products->where('category', $cat) as $product)
+                    <div class="product-card" data-name="{{ strtolower($product->name) }}">
+
+                        {{-- Show actual image if exists, else emoji --}}
+                        @if($product->image && file_exists(public_path('images/products/' . $product->image)))
+                            <img class="product-img"
+                                 src="{{ asset('images/products/' . $product->image) }}"
+                                 alt="{{ $product->name }}">
+                        @else
+                            <div class="product-emoji">{{ $emoji }}</div>
+                        @endif
+
+                        <div class="product-body">
+                            <div class="product-name">{{ $product->name }}</div>
+                            @if($product->description)
+                            <div class="product-desc">{{ $product->description }}</div>
+                            @endif
+
+                            @if(auth()->user()->role === 'admin')
+                                <div class="stock-chip">Stock: {{ $product->stock }}</div>
+                            @elseif($product->stock <= 0)
+                                <div class="oos-label">Out of Stock</div>
+                            @endif
+
+                            <div class="product-footer">
+                                <div class="product-price">₱{{ number_format($product->price, 2) }}</div>
+                                @if(auth()->user()->role !== 'admin')
+                                    @if($product->stock > 0)
+                                    <button class="add-btn"
+                                            onclick="addToCart({{ $product->id }}, '{{ addslashes($product->name) }}', {{ $product->price }})">+</button>
+                                    @else
+                                    <button class="add-btn oos" disabled>✕</button>
+                                    @endif
+                                @endif
+                            </div>
+                        </div>
+
+                        @if(auth()->user()->role === 'admin')
+                        <div class="admin-actions">
+                            <a href="{{ route('admin.products.edit', $product->id) }}">Edit</a>
+                            <form method="POST" action="{{ route('admin.products.delete', $product->id) }}" style="flex:1;display:flex">
+                                @csrf @method('DELETE')
+                                <a href="#" class="del" style="flex:1"
+                                   onclick="if(confirm('Delete {{ addslashes($product->name) }}?')) this.closest('form').submit(); return false;">Delete</a>
+                            </form>
+                        </div>
+                        @endif
+                    </div>
+                    @endforeach
+                </div>
+            </div>
+            @endforeach
+        </div>
+    </div>
+
+    {{-- CART SIDEBAR --}}
+    @if(auth()->user()->role !== 'admin')
+    <div class="cart-sidebar">
+        <div class="cart-head">
+            <h3>Your Order</h3>
+            <span class="cart-badge" id="cart-badge">{{ $cartCount }}</span>
+        </div>
+        <div class="cart-items" id="cart-items">
+            @if(empty($cart))
+            <div class="cart-empty">
+                <div class="cart-empty-icon">🛒</div>
+                <span>Cart is empty</span>
+            </div>
+            @else
+                @foreach($cart as $id => $item)
+                <div class="cart-item">
+                    <div class="cart-item-info">
+                        <div class="cart-item-name">{{ $item['name'] }}</div>
+                        <div class="cart-item-price">₱{{ number_format($item['price'], 2) }}</div>
+                    </div>
+                    <div class="cart-qty">
+                        <button class="qty-btn" onclick="updateCart({{ $id }}, -1)">−</button>
+                        <span class="qty-num">{{ $item['quantity'] }}</span>
+                        <button class="qty-btn" onclick="updateCart({{ $id }}, 1)">+</button>
+                    </div>
+                </div>
+                @endforeach
+            @endif
+        </div>
+        <div class="cart-foot">
+            <div class="cart-total-row">
+                <span class="cart-total-label">Total</span>
+                <span class="cart-total-amt" id="cart-total">₱{{ number_format($cartTotal, 2) }}</span>
+            </div>
+            <a href="{{ route('orders.checkout') }}"
+               id="checkout-btn"
+               class="checkout-btn {{ empty($cart) ? 'disabled' : '' }}">
+               Place Order →
+            </a>
+        </div>
+    </div>
+    @endif
+
+</div>
+@endsection
+
+@push('scripts')
+<script>
+const CART_ADD_URL    = "{{ route('cart.add') }}";
+const CART_UPDATE_URL = "{{ route('cart.update') }}";
+const CSRF            = document.querySelector('meta[name="csrf-token"]').content;
+
+function showCat(index, btn) {
+    document.querySelectorAll('.cat-section').forEach(s => { s.classList.remove('active'); s.style.display = ''; });
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+    var s = document.getElementById('cat-' + index);
+    if(s) s.classList.add('active');
+    if(btn) btn.classList.add('active');
+    var si = document.getElementById('search');
+    if(si && si.value) { si.value = ''; filterProducts(''); }
+}
+
+function filterProducts(q) {
+    q = q.toLowerCase().trim();
+    var sections  = document.querySelectorAll('.cat-section');
+    var tabs      = document.querySelectorAll('.tab-btn');
+    var noResults = document.getElementById('no-results');
+    if (!q) {
+        sections.forEach((s, i) => { s.style.display = ''; s.classList.toggle('active', i === 0); });
+        tabs.forEach((b, i) => b.classList.toggle('active', i === 0));
+        document.querySelectorAll('.product-card').forEach(c => c.style.display = '');
+        noResults.classList.remove('visible');
+        return;
+    }
+    tabs.forEach(b => b.classList.remove('active'));
+    sections.forEach(s => s.classList.remove('active'));
+    var any = false;
+    sections.forEach(section => {
+        var cards = section.querySelectorAll('.product-card');
+        var has = false;
+        cards.forEach(c => {
+            var match = (c.dataset.name || '').includes(q);
+            c.style.display = match ? '' : 'none';
+            if (match) has = true;
+        });
+        section.style.display = has ? 'block' : 'none';
+        if (has) any = true;
+    });
+    noResults.classList.toggle('visible', !any);
+}
+
+function addToCart(id, name, price) {
+    fetch(CART_ADD_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-TOKEN': CSRF },
+        body: JSON.stringify({ id, name, price })
+    })
+    .then(r => r.json())
+    .then(data => {
+        if (data.error) { showToast(data.error, 'error'); return; }
+        renderCart(data.cart, data.total, data.count);
+        showToast(name + ' added!', 'success');
+    })
+    .catch(() => showToast('Could not reach server.', 'error'));
+}
+
+function updateCart(id, change) {
+    fetch(CART_UPDATE_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-TOKEN': CSRF },
+        body: JSON.stringify({ id, change })
+    })
+    .then(r => r.json())
+    .then(data => { if (!data.error) renderCart(data.cart, data.total, data.count); });
+}
+
+function renderCart(cart, total, count) {
+    document.getElementById('cart-badge').textContent = count;
+    document.getElementById('cart-total').textContent = '₱' + parseFloat(total.replace(/,/g,'')).toLocaleString('en-PH',{minimumFractionDigits:2,maximumFractionDigits:2});
+    var list = document.getElementById('cart-items');
+    var btn  = document.getElementById('checkout-btn');
+    if (!cart || Object.keys(cart).length === 0) {
+        list.innerHTML = '<div class="cart-empty"><div class="cart-empty-icon">🛒</div><span>Cart is empty</span></div>';
+        btn.classList.add('disabled');
+        return;
+    }
+    btn.classList.remove('disabled');
+    var html = '';
+    for (var pid in cart) {
+        var item = cart[pid];
+        html += '<div class="cart-item">'
+              + '<div class="cart-item-info"><div class="cart-item-name">' + esc(item.name) + '</div>'
+              + '<div class="cart-item-price">₱' + parseFloat(item.price).toFixed(2) + '</div></div>'
+              + '<div class="cart-qty">'
+              + '<button class="qty-btn" onclick="updateCart(' + pid + ',-1)">−</button>'
+              + '<span class="qty-num">' + item.quantity + '</span>'
+              + '<button class="qty-btn" onclick="updateCart(' + pid + ',1)">+</button>'
+              + '</div></div>';
+    }
+    list.innerHTML = html;
+}
+</script>
+@endpush
+
+--- resources/views/orders/checkout.blade.php ---
+
+{{-- resources/views/orders/checkout.blade.php --}}
+@extends('layouts.app')
+@section('title', 'Checkout — Yan\'s Pizza')
+
+@push('styles')
+<style>
+    .checkout-page { min-height:calc(100vh - 64px); background:var(--bg); display:flex; justify-content:center; padding:48px 24px; }
+    .checkout-wrap { width:100%; max-width:680px; }
+    .checkout-wrap h2 { font-family:'Cormorant Garamond',serif; font-size:36px; font-weight:300; color:var(--cream); margin-bottom:6px; }
+    .checkout-subtitle { font-size:13px; color:var(--muted); margin-bottom:32px; }
+
+    .checkout-grid { display:grid; grid-template-columns:1fr 1fr; gap:20px; }
+    @media(max-width:600px){ .checkout-grid { grid-template-columns:1fr; } }
+
+    .section-card { background:var(--surface); border:1px solid var(--border); margin-bottom:20px; }
+    .section-head { padding:14px 20px; border-bottom:1px solid var(--border); font-size:10px; font-weight:700; letter-spacing:2px; text-transform:uppercase; color:var(--muted); display:flex; align-items:center; gap:8px; }
+    .section-body { padding:20px; }
+
+    .field-group { margin-bottom:18px; }
+    .field-group:last-child { margin-bottom:0; }
+    .field-label { font-size:11px; font-weight:700; letter-spacing:1.5px; text-transform:uppercase; color:var(--muted); display:block; margin-bottom:8px; }
+    .field-input { width:100%; padding:11px 16px; background:var(--surface2); border:1px solid var(--border); color:var(--cream); font-family:'DM Sans',sans-serif; font-size:14px; outline:none; transition:border-color .2s; }
+    .field-input:focus { border-color:var(--gold); }
+    .field-input::placeholder { color:var(--muted); }
+    .field-input.is-invalid { border-color:var(--red); }
+    .invalid-feedback { font-size:12px; color:#E74C3C; margin-top:4px; }
+    .field-input[readonly] { opacity:.6; cursor:not-allowed; }
+
+    /* COD badge */
+    .cod-badge {
+        display:flex; align-items:center; gap:12px;
+        padding:14px 16px; background:rgba(39,174,96,.07);
+        border:1px solid rgba(39,174,96,.2);
+    }
+    .cod-icon { font-size:24px; }
+    .cod-text h4 { font-size:14px; color:#2ECC71; font-weight:600; margin-bottom:2px; }
+    .cod-text p { font-size:12px; color:var(--muted); }
+
+    /* ASAP badge */
+    .asap-badge {
+        display:flex; align-items:center; gap:12px;
+        padding:14px 16px; background:rgba(200,136,42,.07);
+        border:1px solid rgba(200,136,42,.2);
+    }
+    .asap-icon { font-size:24px; }
+    .asap-text h4 { font-size:14px; color:var(--gold); font-weight:600; margin-bottom:2px; }
+    .asap-text p { font-size:12px; color:var(--muted); }
+
+    /* Order summary */
+    .summary-item { display:flex; justify-content:space-between; padding:10px 20px; font-size:13px; border-bottom:1px solid rgba(255,255,255,.04); }
+    .summary-item:last-child { border-bottom:none; }
+    .summary-item span:first-child { color:var(--text); }
+    .summary-item span:last-child { color:var(--gold); font-weight:600; }
+    .summary-total { display:flex; justify-content:space-between; align-items:baseline; padding:16px 20px; background:var(--surface2); border-top:1px solid var(--border); }
+    .summary-total-label { font-size:10px; font-weight:700; letter-spacing:2px; text-transform:uppercase; color:var(--muted); }
+    .summary-total-amt { font-family:'Cormorant Garamond',serif; font-size:28px; color:var(--gold); font-weight:600; }
+
+    .place-btn { width:100%; padding:15px; background:var(--gold); color:#000; font-size:12px; font-weight:700; letter-spacing:2px; text-transform:uppercase; border:none; cursor:pointer; font-family:'DM Sans',sans-serif; transition:background .2s; margin-top:20px; }
+    .place-btn:hover { background:var(--gold-lt); }
+</style>
+@endpush
+
+@section('content')
+<div class="checkout-page">
+    <div class="checkout-wrap">
+        <h2>Checkout</h2>
+        <p class="checkout-subtitle">Review your delivery details and order summary</p>
+
+        <form action="{{ route('orders.saveDraft') }}" method="POST">
+        @csrf
+
+        <div class="checkout-grid">
+
+            {{-- LEFT COLUMN --}}
+            <div>
+                {{-- CONTACT INFO --}}
+                <div class="section-card">
+                    <div class="section-head">👤 Contact Information</div>
+                    <div class="section-body">
+                        <div class="field-group">
+                            <label class="field-label">Full Name</label>
+                            <input type="text" name="customer_name"
+                                   class="field-input {{ $errors->has('customer_name') ? 'is-invalid' : '' }}"
+                                   value="{{ old('customer_name', $user->name) }}"
+                                   placeholder="Juan dela Cruz" required>
+                            @error('customer_name')
+                            <div class="invalid-feedback">{{ $message }}</div>
+                            @enderror
+                        </div>
+                        <div class="field-group">
+                            <label class="field-label">Phone Number</label>
+                            <input type="text" name="phone"
+                                   class="field-input {{ $errors->has('phone') ? 'is-invalid' : '' }}"
+                                   value="{{ old('phone', $user->phone) }}"
+                                   placeholder="09xxxxxxxxx" required>
+                            @error('phone')
+                            <div class="invalid-feedback">{{ $message }}</div>
+                            @enderror
+                        </div>
+                    </div>
+                </div>
+
+                {{-- DELIVERY ADDRESS --}}
+                <div class="section-card">
+                    <div class="section-head">📍 Delivery Address</div>
+                    <div class="section-body">
+                        <div class="field-group">
+                            <label class="field-label">Full Address</label>
+                            <textarea name="address"
+                                      class="field-input {{ $errors->has('address') ? 'is-invalid' : '' }}"
+                                      style="height:90px;resize:vertical;"
+                                      placeholder="e.g. Purok 3, Brgy. Santo Niño, General Santos City"
+                                      required>{{ old('address', $user->address ?? '') }}</textarea>
+                            @error('address')
+                            <div class="invalid-feedback">{{ $message }}</div>
+                            @enderror
+                        </div>
+                    </div>
+                </div>
+
+                {{-- PAYMENT --}}
+                <div class="section-card">
+                    <div class="section-head">💵 Payment Method</div>
+                    <div class="section-body">
+                        <div class="cod-badge">
+                            <div class="cod-icon">💵</div>
+                            <div class="cod-text">
+                                <h4>Cash on Delivery</h4>
+                                <p>Pay when your order arrives at your door</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                {{-- DELIVERY TIME --}}
+                <div class="section-card">
+                    <div class="section-head">🕐 Delivery Time</div>
+                    <div class="section-body">
+                        <div class="asap-badge">
+                            <div class="asap-icon">⚡</div>
+                            <div class="asap-text">
+                                <h4>As Soon As Possible</h4>
+                                <p>We'll deliver as fast as we can!</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                {{-- NOTES --}}
+                <div class="section-card">
+                    <div class="section-head">📝 Special Instructions</div>
+                    <div class="section-body">
+                        <textarea name="notes"
+                                  class="field-input"
+                                  style="height:80px;resize:vertical;"
+                                  placeholder="e.g. Extra cheese, no onions, ring the bell twice...">{{ old('notes') }}</textarea>
+                    </div>
+                </div>
+            </div>
+
+            {{-- RIGHT COLUMN — ORDER SUMMARY --}}
+            <div>
+                <div class="section-card" style="position:sticky;top:80px;">
+                    <div class="section-head">🛒 Order Summary</div>
+                    @foreach($cart as $id => $item)
+                    <div class="summary-item">
+                        <span>{{ $item['name'] }} ×{{ $item['quantity'] }}</span>
+                        <span>₱{{ number_format($item['price'] * $item['quantity'], 2) }}</span>
+                    </div>
+                    @endforeach
+                    <div class="summary-total">
+                        <span class="summary-total-label">Total</span>
+                        <span class="summary-total-amt">₱{{ number_format($subtotal, 2) }}</span>
+                    </div>
+
+                    <div style="padding:16px 20px;border-top:1px solid var(--border);">
+                        <div style="display:flex;justify-content:space-between;font-size:13px;margin-bottom:8px;">
+                            <span style="color:var(--muted);">Payment</span>
+                            <span style="color:#2ECC71;font-weight:600;">Cash on Delivery</span>
+                        </div>
+                        <div style="display:flex;justify-content:space-between;font-size:13px;">
+                            <span style="color:var(--muted);">Delivery</span>
+                            <span style="color:var(--gold);font-weight:600;">ASAP ⚡</span>
+                        </div>
+                    </div>
+
+                    <div style="padding:0 20px 20px;">
+                        <button type="submit" class="place-btn">
+                            Place Order →
+                        </button>
+                        <a href="{{ route('products.index') }}"
+                           style="display:block;text-align:center;margin-top:12px;font-size:12px;color:var(--muted);">
+                            ← Back to Menu
+                        </a>
+                    </div>
+                </div>
+            </div>
+
+        </div>
+        </form>
+    </div>
+</div>
+@endsection
+
+--- resources/views/orders/index.blade.php ---
+
+{{-- resources/views/orders/index.blade.php --}}
+@extends('layouts.app')
+@section('title', 'My Orders — Yan\'s Pizza')
+
+@push('styles')
+<style>
+    .orders-page { background:var(--bg); min-height:calc(100vh - 64px); padding:48px; }
+    .order-card { background:var(--surface); border:1px solid var(--border); max-width:720px; margin-bottom:16px; transition:border-color .2s; }
+    .order-card:hover { border-color:rgba(200,136,42,.2); }
+    .order-head { display:flex; justify-content:space-between; align-items:center; padding:16px 24px; border-bottom:1px solid var(--border); flex-wrap:wrap; gap:10px; }
+    .order-id { font-family:'Cormorant Garamond',serif; font-size:18px; color:var(--cream); }
+    .order-date { font-size:11px; color:var(--muted); margin-top:2px; }
+    .order-notice { padding:10px 24px; font-size:12px; border-bottom:1px solid var(--border); line-height:1.5; }
+    .order-notes { padding:8px 24px; font-size:12px; color:var(--muted); border-bottom:1px solid var(--border); }
+    .order-items { padding:4px 0; }
+    .order-item-row { display:flex; justify-content:space-between; padding:8px 24px; font-size:13px; border-bottom:1px solid rgba(255,255,255,.04); }
+    .order-item-row:last-child { border-bottom:none; }
+    .order-item-row span:first-child { color:var(--text); }
+    .order-item-row span:last-child { color:var(--gold); font-weight:600; }
+    .order-foot { display:flex; justify-content:space-between; align-items:center; padding:14px 24px; border-top:1px solid var(--border); background:var(--surface2); flex-wrap:wrap; gap:12px; }
+    .order-total { font-family:'Cormorant Garamond',serif; font-size:22px; color:var(--gold); font-weight:600; }
+    .order-actions { display:flex; gap:8px; flex-wrap:wrap; }
+    .empty-state { text-align:center; padding:80px 40px; color:var(--muted); max-width:720px; }
+    .empty-icon { font-size:48px; opacity:.2; margin-bottom:16px; }
+    .empty-state a { color:var(--gold); }
+
+    @php
+    $notices = [
+        'draft'      => ['color'=>'#3498DB', 'icon'=>'📝', 'text'=>'Draft — edit freely, then submit when ready.'],
+        'submitted'  => ['color'=>'#E8A84A', 'icon'=>'⏳', 'text'=>'Submitted — waiting for kitchen approval. You can still cancel.'],
+        'approved'   => ['color'=>'#2ECC71', 'icon'=>'✅', 'text'=>'Approved — your order is confirmed!'],
+        'processing' => ['color'=>'#2980B9', 'icon'=>'🍳', 'text'=>'Processing — being prepared in the kitchen.'],
+        'ready'      => ['color'=>'#27AE60', 'icon'=>'🔔', 'text'=>'Ready — your order is ready for pick-up!'],
+        'completed'  => ['color'=>'#888',    'icon'=>'🎉', 'text'=>'Completed — thank you for ordering!'],
+        'cancelled'  => ['color'=>'#C0392B', 'icon'=>'✕',  'text'=>'Cancelled.'],
+    ];
+    @endphp
+</style>
+@endpush
+
+@section('content')
+<div class="orders-page">
+    <div class="page-header">
+        <div class="page-title">
+            <small>Customer</small>
+            My Orders
+        </div>
+        <a href="{{ route('products.index') }}" class="btn btn-gold">+ New Order</a>
+    </div>
+
+    @if($orders->isEmpty())
+    <div class="empty-state">
+        <div class="empty-icon">🍕</div>
+        <p>No orders yet. <a href="{{ route('products.index') }}">Start ordering!</a></p>
+    </div>
+    @else
+        @foreach($orders as $order)
+        @php $notice = $notices[$order->status] ?? null; @endphp
+        <div class="order-card">
+            <div class="order-head">
+                <div>
+                    <div class="order-id">Order #{{ str_pad($order->id, 4, '0', STR_PAD_LEFT) }}</div>
+                    <div class="order-date">{{ $order->created_at->format('M d, Y · h:i A') }}</div>
+                </div>
+                <span class="badge badge-{{ $order->status }}">{{ ucfirst($order->status) }}</span>
+            </div>
+
+            @if($notice)
+            <div class="order-notice" style="color:{{ $notice['color'] }};background:rgba(0,0,0,.15);">
+                {{ $notice['icon'] }} {{ $notice['text'] }}
+            </div>
+            @endif
+
+            @if($order->notes)
+            <div class="order-notes">📌 {{ $order->notes }}</div>
+            @endif
+
+            <div class="order-items">
+                @foreach($order->items as $item)
+                <div class="order-item-row">
+                    <span>{{ $item->product_name }} ×{{ $item->quantity }}</span>
+                    <span>₱{{ number_format($item->subtotal, 2) }}</span>
+                </div>
+                @endforeach
+            </div>
+
+            <div class="order-foot">
+                <span class="order-total">₱{{ number_format($order->total_amount, 2) }}</span>
+                <div class="order-actions">
+                    @if($order->status === 'draft')
+                        <a href="{{ route('orders.edit', $order->id) }}" class="btn btn-ghost btn-sm">✏️ Edit</a>
+                        <form method="POST" action="{{ route('orders.submit') }}" style="display:inline"
+                              onsubmit="return confirm('Submit this order to the kitchen? You won\'t be able to edit it.')">
+                            @csrf
+                            <input type="hidden" name="order_id" value="{{ $order->id }}">
+                            <button type="submit" class="btn btn-green btn-sm">📤 Submit</button>
+                        </form>
+                        <form method="POST" action="{{ route('orders.cancel') }}" style="display:inline"
+                              onsubmit="return confirm('Cancel this order?')">
+                            @csrf
+                            <input type="hidden" name="order_id" value="{{ $order->id }}">
+                            <button type="submit" class="btn btn-danger btn-sm">✕ Cancel</button>
+                        </form>
+                    @elseif($order->status === 'submitted')
+                        <form method="POST" action="{{ route('orders.cancel') }}" style="display:inline"
+                              onsubmit="return confirm('Cancel this submitted order?')">
+                            @csrf
+                            <input type="hidden" name="order_id" value="{{ $order->id }}">
+                            <button type="submit" class="btn btn-danger btn-sm">✕ Cancel</button>
+                        </form>
+                    @endif
+                </div>
+            </div>
+        </div>
+        @endforeach
+    @endif
+</div>
+@endsection
+
+--- resources/views/admin/orders.blade.php ---
+
+{{-- resources/views/admin/orders.blade.php --}}
+@extends('layouts.app')
+@section('title', 'Orders — Admin — Yan\'s Pizza')
+
+@push('styles')
+<style>
+    .admin-page { background:var(--bg); min-height:calc(100vh - 64px); padding:48px; }
+    .filter-tabs { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:28px; }
+    .filter-tab { padding:7px 16px; font-size:11px; font-weight:700; letter-spacing:1.5px; text-transform:uppercase; color:var(--muted); background:transparent; border:1px solid var(--border); text-decoration:none; transition:all .18s; }
+    .filter-tab:hover { color:var(--cream); border-color:rgba(200,136,42,.3); }
+    .filter-tab.active { background:var(--gold); color:#000; border-color:var(--gold); }
+    .filter-count { font-size:10px; opacity:.7; margin-left:4px; }
+
+    .order-card { background:var(--surface); border:1px solid var(--border); max-width:900px; margin-bottom:16px; transition:border-color .2s; }
+    .order-card:hover { border-color:rgba(200,136,42,.2); }
+    .order-head { display:flex; justify-content:space-between; align-items:center; padding:16px 24px; border-bottom:1px solid var(--border); flex-wrap:wrap; gap:10px; }
+    .order-meta h4 { font-family:'Cormorant Garamond',serif; font-size:18px; color:var(--cream); }
+    .order-meta p { font-size:12px; color:var(--muted); margin-top:2px; }
+
+    /* Delivery info bar */
+    .delivery-bar {
+        display:grid; grid-template-columns:repeat(auto-fill,minmax(180px,1fr));
+        gap:1px; background:var(--border); border-bottom:1px solid var(--border);
+    }
+    .delivery-item { padding:10px 16px; background:var(--surface2); }
+    .delivery-label { font-size:10px; font-weight:700; letter-spacing:1.5px; text-transform:uppercase; color:var(--muted); margin-bottom:4px; }
+    .delivery-value { font-size:13px; color:var(--cream); }
+
+    .awaiting-bar { display:flex; align-items:center; justify-content:space-between; padding:10px 24px; background:rgba(39,174,96,.06); border-bottom:1px solid rgba(39,174,96,.15); flex-wrap:wrap; gap:10px; }
+    .awaiting-label { font-size:12px; color:#2ECC71; }
+    .awaiting-actions { display:flex; gap:8px; }
+
+    .order-items-list { padding:4px 0; }
+    .order-row { display:flex; justify-content:space-between; padding:9px 24px; font-size:13px; border-bottom:1px solid rgba(255,255,255,.04); }
+    .order-row:last-child { border-bottom:none; }
+    .order-row span:first-child { color:var(--text); }
+    .order-row span:last-child { color:var(--gold); font-weight:600; }
+    .order-notes { padding:8px 24px; font-size:12px; color:var(--muted); border-bottom:1px solid var(--border); background:rgba(200,136,42,.04); }
+
+    .order-foot { display:flex; align-items:center; justify-content:space-between; padding:14px 24px; border-top:1px solid var(--border); background:var(--surface2); flex-wrap:wrap; gap:12px; }
+    .order-total { font-family:'Cormorant Garamond',serif; font-size:22px; color:var(--gold); font-weight:600; }
+    .status-form { display:flex; gap:8px; align-items:center; }
+    .status-select { padding:8px 12px; background:var(--surface); border:1px solid var(--border); color:var(--cream); font-family:'DM Sans',sans-serif; font-size:12px; outline:none; cursor:pointer; }
+    .status-select:focus { border-color:var(--gold); }
+    .empty-state { text-align:center; padding:80px; color:var(--muted); max-width:900px; }
+    .empty-icon { font-size:48px; opacity:.2; margin-bottom:16px; }
+</style>
+@endpush
+
+@section('content')
+<div class="admin-page">
+    <div class="page-header">
+        <div class="page-title">
+            <small>Admin</small>
+            Customer Orders
+        </div>
+    </div>
+
+    {{-- Filter tabs --}}
+    <div class="filter-tabs">
+        <a href="{{ route('admin.orders') }}" class="filter-tab {{ $filter === 'all' ? 'active' : '' }}">
+            All <span class="filter-count">({{ $counts->sum() }})</span>
+        </a>
+        @foreach(\App\Models\Order::STATUSES as $s)
+        <a href="{{ route('admin.orders', ['filter' => $s]) }}" class="filter-tab {{ $filter === $s ? 'active' : '' }}">
+            {{ ucfirst($s) }} <span class="filter-count">({{ $counts[$s] ?? 0 }})</span>
+        </a>
+        @endforeach
+    </div>
+
+    @if($orders->isEmpty())
+    <div class="empty-state">
+        <div class="empty-icon">📋</div>
+        <p>No {{ $filter !== 'all' ? $filter : '' }} orders found.</p>
+    </div>
+    @else
+        @foreach($orders as $order)
+        <div class="order-card">
+            <div class="order-head">
+                <div class="order-meta">
+                    <h4>Order #{{ str_pad($order->id, 4, '0', STR_PAD_LEFT) }}</h4>
+                    <p>{{ $order->user->name }} · {{ $order->created_at->format('M d, Y h:i A') }}</p>
+                </div>
+                <span class="badge badge-{{ $order->status }}">{{ ucfirst($order->status) }}</span>
+            </div>
+
+            {{-- DELIVERY INFO --}}
+            <div class="delivery-bar">
+                <div class="delivery-item">
+                    <div class="delivery-label">👤 Customer</div>
+                    <div class="delivery-value">{{ $order->customer_name ?? $order->user->name }}</div>
+                </div>
+                <div class="delivery-item">
+                    <div class="delivery-label">📞 Phone</div>
+                    <div class="delivery-value">{{ $order->phone ?? '—' }}</div>
+                </div>
+                <div class="delivery-item">
+                    <div class="delivery-label">📍 Address</div>
+                    <div class="delivery-value">{{ $order->address ?? '—' }}</div>
+                </div>
+                <div class="delivery-item">
+                    <div class="delivery-label">💵 Payment</div>
+                    <div class="delivery-value" style="color:#2ECC71;">{{ $order->payment_method ?? 'Cash on Delivery' }}</div>
+                </div>
+                <div class="delivery-item">
+                    <div class="delivery-label">🕐 Delivery</div>
+                    <div class="delivery-value" style="color:var(--gold);">{{ $order->delivery_time ?? 'ASAP' }} ⚡</div>
+                </div>
+            </div>
+
+            @if($order->status === 'submitted')
+            <div class="awaiting-bar">
+                <span class="awaiting-label">🔔 Awaiting your approval</span>
+                <div class="awaiting-actions">
+                    <form method="POST" action="{{ route('admin.orders.approve') }}" style="display:inline"
+                          onsubmit="return confirm('Approve order? Stock will be deducted.')">
+                        @csrf
+                        <input type="hidden" name="order_id" value="{{ $order->id }}">
+                        <button type="submit" class="btn btn-green btn-sm">✓ Approve</button>
+                    </form>
+                    <form method="POST" action="{{ route('admin.orders.reject') }}" style="display:inline"
+                          onsubmit="return confirm('Reject this order?')">
+                        @csrf
+                        <input type="hidden" name="order_id" value="{{ $order->id }}">
+                        <button type="submit" class="btn btn-danger btn-sm">✕ Reject</button>
+                    </form>
+                </div>
+            </div>
+            @endif
+
+            @if($order->notes)
+            <div class="order-notes">📌 {{ $order->notes }}</div>
+            @endif
+
+            <div class="order-items-list">
+                @foreach($order->items as $item)
+                <div class="order-row">
+                    <span>{{ $item->product_name }} ×{{ $item->quantity }}</span>
+                    <span>₱{{ number_format($item->subtotal, 2) }}</span>
+                </div>
+                @endforeach
+            </div>
+
+            <div class="order-foot">
+                <form method="POST" action="{{ route('admin.orders.updateStatus') }}" class="status-form"
+                      onsubmit="return confirmStatus(this, '{{ $order->status }}')">
+                    @csrf
+                    <input type="hidden" name="order_id" value="{{ $order->id }}">
+                    <select name="status" class="status-select">
+                        @foreach(\App\Models\Order::STATUSES as $s)
+                        <option value="{{ $s }}" {{ $order->status === $s ? 'selected' : '' }}>
+                            {{ ucfirst($s) }}
+                        </option>
+                        @endforeach
+                    </select>
+                    <button type="submit" class="btn btn-ghost btn-sm">Update</button>
+                </form>
+                <div class="order-total">₱{{ number_format($order->total_amount, 2) }}</div>
+            </div>
+        </div>
+        @endforeach
+    @endif
+</div>
+@endsection
+
+@push('scripts')
+<script>
+function confirmStatus(form, current) {
+    var ns = form.querySelector('select[name="status"]').value;
+    if (ns === current) { alert('Already "' + current + '" — no change.'); return false; }
+    if (ns === 'approved') return confirm('Approve? Stock will be deducted from inventory.');
+    if (ns === 'cancelled' && ['approved','processing','ready'].includes(current))
+        return confirm('Cancel this order? Stock will be restored to inventory.');
+    return confirm('Update status to "' + ns + '"?');
+}
+</script>
+@endpush
+
+--- resources/views/admin/products.blade.php ---
+
+{{-- resources/views/admin/products.blade.php --}}
+@extends('layouts.app')
+@section('title', 'Products — Admin — Yan\'s Pizza')
+
+@push('styles')
+<style>
+    .admin-page { background:var(--bg); min-height:calc(100vh - 64px); padding:48px; }
+    .products-table-wrap { max-width:900px; background:var(--surface); border:1px solid var(--border); }
+    table { width:100%; border-collapse:collapse; }
+    thead th { font-size:10px; font-weight:700; letter-spacing:2px; text-transform:uppercase; color:var(--muted); padding:14px 20px; text-align:left; border-bottom:1px solid var(--border); }
+    tbody td { padding:14px 20px; font-size:13px; color:var(--text); border-bottom:1px solid rgba(255,255,255,.04); vertical-align:middle; }
+    tbody tr:last-child td { border-bottom:none; }
+    tbody tr:hover td { background:rgba(255,255,255,.02); }
+    .product-name-cell { font-family:'Cormorant Garamond',serif; font-size:16px; color:var(--cream); }
+    .product-desc-cell { font-size:12px; color:var(--muted); max-width:200px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .price-cell { color:var(--gold); font-weight:600; font-family:'Cormorant Garamond',serif; font-size:16px; }
+    .stock-cell { font-weight:600; }
+    .stock-ok  { color:#2ECC71; }
+    .stock-low { color:#E8A84A; }
+    .stock-oos { color:var(--red); }
+    .actions-cell { display:flex; gap:8px; align-items:center; }
+    .cat-chip { font-size:10px; font-weight:700; letter-spacing:1px; text-transform:uppercase; padding:3px 10px; background:rgba(200,136,42,.12); color:var(--gold); border-radius:2px; }
+    .empty-state { text-align:center; padding:80px 40px; color:var(--muted); }
+    .empty-icon { font-size:48px; opacity:.2; margin-bottom:16px; }
+</style>
+@endpush
+
+@section('content')
+<div class="admin-page">
+    <div class="page-header">
+        <div class="page-title">
+            <small>Admin</small>
+            Products
+        </div>
+        <a href="{{ route('admin.products.create') }}" class="btn btn-gold">+ Add Product</a>
+    </div>
+
+    @if($products->isEmpty())
+    <div class="empty-state">
+        <div class="empty-icon">🍕</div>
+        <p>No products yet. <a href="{{ route('admin.products.create') }}" style="color:var(--gold)">Add one!</a></p>
+    </div>
+    @else
+    <div class="products-table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Product</th>
+                    <th>Category</th>
+                    <th>Price</th>
+                    <th>Stock</th>
+                    <th>Actions</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach($products as $product)
+                <tr>
+                    <td>
+                        <div class="product-name-cell">{{ $product->name }}</div>
+                        @if($product->description)
+                        <div class="product-desc-cell">{{ $product->description }}</div>
+                        @endif
+                    </td>
+                    <td><span class="cat-chip">{{ $product->category }}</span></td>
+                    <td class="price-cell">₱{{ number_format($product->price, 2) }}</td>
+                    <td>
+                        @php
+                            $stockClass = $product->stock <= 0 ? 'stock-oos' : ($product->stock <= 5 ? 'stock-low' : 'stock-ok');
+                        @endphp
+                        <span class="stock-cell {{ $stockClass }}">
+                            {{ $product->stock <= 0 ? 'Out of Stock' : $product->stock }}
+                        </span>
+                    </td>
+                    <td>
+                        <div class="actions-cell">
+                            <a href="{{ route('admin.products.edit', $product->id) }}" class="btn btn-ghost btn-sm">Edit</a>
+                            <form method="POST" action="{{ route('admin.products.delete', $product->id) }}"
+                                  onsubmit="return confirm('Delete {{ addslashes($product->name) }}? This cannot be undone.')">
+                                @csrf @method('DELETE')
+                                <button type="submit" class="btn btn-danger btn-sm">Delete</button>
+                            </form>
+                        </div>
+                    </td>
+                </tr>
+                @endforeach
+            </tbody>
+        </table>
+    </div>
+    @endif
+</div>
+@endsection
+
+--- database/migrations/2026_05_02_201053_create_products_table.php ---
+
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('products', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+            $table->text('description')->nullable();
+            $table->decimal('price', 10, 2);
+            $table->string('category')->nullable();
+            $table->integer('stock')->default(0); // ✅ FIXED: was boolean, now integer
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('products');
+    }
+};
+
+--- database/migrations/2026_05_02_201149_create_orders_table.php ---
+
+<?php
+// database/migrations/xxxx_xx_xx_create_orders_table.php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('orders', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('user_id')->constrained()->onDelete('cascade');
+            $table->string('status')->default('draft');
+            // status flow: draft → submitted → approved → processing → ready → completed
+            // can also be: cancelled
+            $table->decimal('total_amount', 10, 2)->default(0);
+            $table->text('notes')->nullable();
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('orders');
+    }
+};
+
+--- database/migrations/2026_05_02_201355_create_order_items_table.php ---
+
+<?php
+// database/migrations/xxxx_xx_xx_create_order_items_table.php
+// ✅ FIXED: was incorrectly creating 'orders' table again instead of 'order_items'
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('order_items', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('order_id')->constrained()->onDelete('cascade');
+            $table->foreignId('product_id')->nullable()->constrained()->nullOnDelete();
+            $table->string('product_name'); // snapshot of name at time of order
+            $table->integer('quantity');
+            $table->decimal('price', 10, 2);    // snapshot of price at time of order
+            $table->decimal('subtotal', 10, 2);
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('order_items');
+    }
+};
+
+--- database/migrations/0001_01_01_000000_create_users_table.php ---
+
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+Schema::create('users', function (Blueprint $table) {
+    $table->id();
+    $table->string('name');
+    $table->string('email')->unique();
+    $table->timestamp('email_verified_at')->nullable();
+    $table->string('password');
+    $table->string('role')->default('user'); // ← ADD THIS LINE
+    $table->rememberToken();
+    $table->timestamps();
+});
+
+        Schema::create('password_reset_tokens', function (Blueprint $table) {
+            $table->string('email')->primary();
+            $table->string('token');
+            $table->timestamp('created_at')->nullable();
+        });
+
+        Schema::create('sessions', function (Blueprint $table) {
+            $table->string('id')->primary();
+            $table->foreignId('user_id')->nullable()->index();
+            $table->string('ip_address', 45)->nullable();
+            $table->text('user_agent')->nullable();
+            $table->longText('payload');
+            $table->integer('last_activity')->index();
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('users');
+        Schema::dropIfExists('password_reset_tokens');
+        Schema::dropIfExists('sessions');
+    }
+};
